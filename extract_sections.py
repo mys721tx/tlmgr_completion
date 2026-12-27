@@ -1,269 +1,152 @@
-#!/usr/bin/env python3
-"""
-Extract sections from tlmgr help output by automatically parsing the structure.
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
+"""Split the output of `tlmgr help` into sections and outline their nesting.
 
-This script leverages the consistent indentation in tlmgr help output:
-- Main sections start at column 0 (^[A-Z])
-- Action items start with exactly 2 spaces (^  [a-z])
-
-The script:
-1. Reads tlmgr help output from stdin
-2. Automatically generates section_numbers.txt by parsing the structure
-3. Extracts the OPTIONS section and all ACTION subsections to individual files
-4. Maintains the existing directory structure
-
-Output:
-- section_numbers.txt - Generated structure map
-- help_sections/options.txt - Contains the OPTIONS section
-- help_sections/actions/*.txt - Contains individual action sections
+Writes to the output directory:
+    outline.txt           every heading, indented by its depth
+    <section>.txt         each main section other than ACTIONS
+    actions/<action>.txt  each entry of the ACTIONS section
 
 Usage:
-    tlmgr --help | python3 extract_sections.py
-    # or
-    cat help.txt | python3 extract_sections.py
-
-Features:
-    - Zero manual maintenance - fully automatic parsing
-    - Leverages consistent help output indentation patterns
-    - Generates ~32 section files + 1 structure file
-    - Maintains directory structure
-    - Sanitizes filenames for filesystem compatibility
-    - Automatic backup of existing section_numbers.txt
+    tlmgr help | uv run extract_sections.py [OUTPUT_DIR]
 """
 
+import argparse
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
+DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "help_sections"
 
-class TlmgrExtractor:
-    def __init__(self, output_base_dir, numbers_output=None):
-        self.output_base_dir = Path(output_base_dir)
-        self.numbers_output = numbers_output
-        self.help_lines = []
-        self.sections = {}
-        self.main_sections = []
-        self.action_sections = []
+ACTION_NAME = re.compile(r"\w[\w-]*")
+NUMBERED_ITEM = re.compile(r"\d+\.\s")
 
-    def load_help_stdin(self):
-        """Load the help output from stdin."""
-        self.help_lines = sys.stdin.readlines()
-        print(f"Loaded {len(self.help_lines)} lines from stdin")
 
-    def parse_structure(self):
-        """Parse help.txt file directly to extract section information."""
-        print("Parsing help.txt structure...")
+@dataclass
+class Heading:
+    line: int  # index into the lines of the help
+    depth: int  # 0 for main sections
+    title: str
 
-        in_actions = False
 
-        for i, line in enumerate(self.help_lines, 1):
-            content = line.rstrip()  # Remove trailing whitespace but keep leading
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip())
 
-            # Main sections: start at column 0, all uppercase
-            if content and not line.startswith(" ") and content.isupper():
-                # Skip separator lines
-                if not re.match(r"^[=\-]+$", content):
-                    self.main_sections.append({"name": content, "line": i})
-                    self.sections[content] = {"start_line": i, "type": "main"}
 
-                    # Track when we enter/exit the ACTIONS section
-                    if content == "ACTIONS":
-                        in_actions = True
-                    elif in_actions and content in [
-                        "CONFIGURATION FILE FOR TLMGR",
-                        "CRYPTOGRAPHIC VERIFICATION",
-                        "USER MODE",
-                        "MULTIPLE REPOSITORIES",
-                        "GUI FOR TLMGR",
-                        "MACHINE-READABLE OUTPUT",
-                        "ENVIRONMENT VARIABLES",
-                        "AUTHORS AND COPYRIGHT",
-                    ]:
-                        in_actions = False
+def find_heading_lines(lines: list[str]) -> dict[int, int]:
+    """Map each line that looks like a heading to the indent of its body.
 
-            # Action sections: exactly 2 spaces indentation, within ACTIONS section
-            elif in_actions and line.startswith("  ") and not line.startswith("    "):
-                stripped = content.strip()
-                if stripped:  # Non-empty line
-                    # Extract action name (first word)
-                    action_match = re.match(
-                        r"^\s*(\w[\w\-]*)",
-                        line,
-                    )
-                    if action_match:
-                        action_name = action_match.group(1)
-                        self.action_sections.append(
-                            {
-                                "name": action_name,
-                                "full_line": stripped,
-                                "line": i,
-                            }
-                        )
-                        self.sections[action_name] = {
-                            "start_line": i,
-                            "type": "action",
-                            "original_name": stripped,
-                        }
+    A heading starts a block and is followed, without a blank line, by a deeper
+    line. Several headings in a row may share one body.
+    """
+    bodies: dict[int, int] = {}
+    for i in range(len(lines) - 2, -1, -1):
+        if not lines[i].strip() or not lines[i + 1].strip():
+            continue
+        indent, following = indent_of(lines[i]), indent_of(lines[i + 1])
+        if following > indent:
+            bodies[i] = following
+        elif following == indent and i + 1 in bodies:
+            bodies[i] = bodies[i + 1]
 
-        print(
-            f"Found {len(self.main_sections)} main sections and "
-            f"{len(self.action_sections)} action sections"
-        )
+    headings: dict[int, int] = {}
+    for i in sorted(bodies):
+        if i == 0 or not lines[i - 1].strip() or i - 1 in headings:
+            headings[i] = bodies[i]
+    return headings
 
-        # Debug: print sections found
-        print("Main sections found:")
-        for section in self.main_sections:
-            print(f"  Line {section['line']}: {section['name']}")
 
-        print("Action sections found:")
-        for section in self.action_sections:
-            print(f"  Line {section['line']}: {section['name']}")
+def find_headings(lines: list[str]) -> list[Heading]:
+    """Find all headings and work out how they nest."""
+    headings: list[Heading] = []
+    parents: list[tuple[int, int]] = []  # indents of the headings and bodies
 
-    def generate_numbers(self):
-        """Generate section_numbers.txt file with the parsed structure."""
-        if not self.numbers_output:
-            return
+    for i, body in find_heading_lines(lines).items():
+        indent, title = indent_of(lines[i]), lines[i].strip()
+        if NUMBERED_ITEM.match(title):
+            continue
 
-        from datetime import datetime
-
-        content = []
-        content.append("TLMGR HELP.TXT SECTION STRUCTURE")
-        content.append("=" * 35)
-        content.append("")
-
-        # Main sections
-        content.append("MAIN SECTIONS:")
-        content.append("-" * 14)
-        for section in self.main_sections:
-            content.append(f"Line {section['line']:<4}: {section['name']}")
-        content.append("")
-
-        # Actions subsections
-        content.append("ACTIONS SUBSECTIONS:")
-        content.append("-" * 19)
-        for section in self.action_sections:
-            content.append(f"Line {section['line']:<4}: {section['full_line']}")
-        content.append("")
-
-        # Summary
-        content.append("SUMMARY:")
-        content.append("-" * 8)
-        content.append(f"Total main sections: {len(self.main_sections)}")
-        content.append(f"Total actions: {len(self.action_sections)}")
-        content.append("")
-        content.append(f"Generated on: {datetime.now().strftime('%B %d, %Y')}")
-
-        # Write to file
-        with open(self.numbers_output, "w", encoding="utf-8") as f:
-            f.write("\n".join(content))
-
-        print(
-            f"Generated section_numbers.txt with {len(self.main_sections)} main sections and "
-            f"{len(self.action_sections)} actions"
-        )
-
-    def calc_ranges(self):
-        """Calculate start and end lines for each section."""
-        # Sort sections by start line
-        sorted_sections = sorted(
-            self.sections.items(), key=lambda x: x[1]["start_line"]
-        )
-
-        for i, (name, info) in enumerate(sorted_sections):
-            start_line = info["start_line"]
-
-            # Find end line (start of next section or end of file)
-            if i + 1 < len(sorted_sections):
-                end_line = sorted_sections[i + 1][1]["start_line"] - 1
-            else:
-                end_line = len(self.help_lines)
-
-            info["end_line"] = end_line
-            print(f"Section '{name}': lines {start_line}-{end_line}")
-
-    def sanitize_name(self, name):
-        """Sanitize section name for use as filename."""
-        # Remove or replace problematic characters
-        sanitized = re.sub(r"[^\w\-_\.]", "_", name)
-        sanitized = re.sub(
-            r"_+", "_", sanitized
-        )  # Replace multiple underscores with single
-        sanitized = sanitized.strip("_")
-        # Remove trailing dots that might be problematic
-        sanitized = sanitized.rstrip(".")
-        return sanitized.lower()
-
-    def extract_content(self, name, start_line, end_line):
-        """Extract content for a specific section."""
-        # Convert to 0-based indexing
-        start_idx = start_line - 1
-        end_idx = min(end_line, len(self.help_lines))
-
-        lines = self.help_lines[start_idx:end_idx]
-
-        # Remove trailing empty lines
-        while lines and not lines[-1].strip():
-            lines.pop()
-
-        return "".join(lines)
-
-    def create_dirs(self):
-        """Create necessary output directories."""
-        # Create base help_sections directory
-        self.output_base_dir.mkdir(exist_ok=True)
-
-        # Create actions subdirectory
-        actions_dir = self.output_base_dir / "actions"
-        actions_dir.mkdir(exist_ok=True)
-
-        print(f"Created output directories: {self.output_base_dir}")
-
-    def extract_all(self):
-        """Extract all sections to individual files."""
-        self.create_dirs()
-
-        for name, info in self.sections.items():
-            start_line = info["start_line"]
-            end_line = info["end_line"]
-            sect_type = info["type"]
-
-            content = self.extract_content(name, start_line, end_line)
-
-            # Determine output file path
-            filename = f"{self.sanitize_name(name)}.txt"
-
-            if sect_type == "action":
-                output_path = self.output_base_dir / "actions" / filename
-            elif name == "OPTIONS":
-                output_path = self.output_base_dir / filename
-            else:
-                # Skip other main sections for now (only extracting OPTIONS and actions)
+        # The end of a wrapped heading, such as the one of `conf`
+        if headings and headings[-1].line == i - 1:
+            previous = headings[-1].title
+            if previous.count("[") > previous.count("]"):
+                headings[-1].title += f" {title}"
+                headings[-1].line = i
                 continue
 
-            # Write content to file
-            with open(output_path, "w", encoding="utf-8") as f:
-                f.write(content)
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        # Subsections are indented by two or three spaces. Any other heading
+        # lines up with the body of its parent, or it is example code.
+        if parents and indent not in (2, 3, parents[-1][1]):
+            continue
 
-            print(f"Extracted '{name}' to {output_path}")
+        # Short items have their text on the same line, after a wide gap.
+        title = re.split(r"\s{3,}", title)[0]
+        headings.append(Heading(i, len(parents), title))
+        parents.append((indent, body))
 
-    def run(self):
-        """Run the complete extraction process."""
-        print("Starting tlmgr section extraction...")
-
-        self.load_help_stdin()
-        self.parse_structure()
-        self.generate_numbers()
-        self.calc_ranges()
-        self.extract_all()
-
-        print("Extraction completed!")
+    return headings
 
 
-def main():
-    """Main function."""
-    extractor = TlmgrExtractor("help_sections")
-    extractor.run()
+def file_name(title: str) -> str:
+    return re.sub(r"[^\w-]+", "_", title.lower()) + ".txt"
+
+
+def split_sections(lines: list[str], headings: list[Heading]) -> dict[str, str]:
+    """Map output file names to the contents of their sections."""
+    starts: list[tuple[int, str | None]] = []
+    in_actions = False
+    for heading in headings:
+        if heading.depth == 0:
+            in_actions = heading.title == "ACTIONS"
+            name = None if in_actions else file_name(heading.title)
+            starts.append((heading.line, name))
+        elif in_actions and heading.depth == 1:
+            if match := ACTION_NAME.match(heading.title):
+                starts.append((heading.line, f"actions/{match[0]}.txt"))
+
+    ends = [line for line, _ in starts[1:]] + [len(lines)]
+    return {
+        name: "\n".join(lines[start:end]).rstrip() + "\n"
+        for (start, name), end in zip(starts, ends)
+        if name
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Split the output of `tlmgr help`, read from stdin, into sections."
+    )
+    parser.add_argument(
+        "output_dir",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help="where to write the sections (default: %(default)s)",
+    )
+    args = parser.parse_args()
+
+    if sys.stdin.isatty():
+        parser.error("pipe the output of `tlmgr help` into this script")
+
+    lines = sys.stdin.read().splitlines()
+    headings = find_headings(lines)
+    files = split_sections(lines, headings)
+    if "options.txt" not in files or not any(n.startswith("actions/") for n in files):
+        sys.exit("error: no OPTIONS or ACTIONS section in the input")
+    files["outline.txt"] = "".join(f"{'    ' * h.depth}{h.title}\n" for h in headings)
+
+    (args.output_dir / "actions").mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        (args.output_dir / name).write_text(content, encoding="utf-8")
+
+    print(f"Wrote {len(files)} files to {args.output_dir}")
 
 
 if __name__ == "__main__":
-    exit(main())
+    main()
