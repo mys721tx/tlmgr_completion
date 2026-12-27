@@ -3,7 +3,7 @@
 ## Description
 
 This package provides a completion file for tlmgr. It is tested on tlmgr
-revision 75204 (2025-05-13 23:48:24 +0200).
+revision 81627 (2026-12-18 22:13:44 +0100).
 
 ## Author
 
